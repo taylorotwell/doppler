@@ -5,6 +5,7 @@
 
 mod alerts;
 mod dealias;
+mod favorites;
 mod feed;
 mod geo;
 mod gpu;
@@ -24,6 +25,7 @@ use std::time::Duration;
 use rune::{App, AppHandle, AppSpec, Cursor, Drag, Key, KeyEvent, MagnifyEvent, Phase, PointerEvent, TextEdit, Titlebar, Tx, WheelEvent};
 
 use alerts::Warning;
+use favorites::Favorite;
 use geo::{Camera, Flight, Point, SITES, Site};
 use location::Locator;
 use mosaic::Mosaic;
@@ -85,6 +87,25 @@ pub struct Picker {
     pub index: usize,
 }
 
+/// Favorite locations, open over the map.
+pub struct FavoritesPanel {
+    pub name: TextEdit,
+    pub index: usize,
+    /// Naming the view on show, rather than browsing the list.
+    pub naming: bool,
+    /// The favorite waiting on a delete confirmation.
+    pub confirm_delete: Option<usize>,
+    /// Which confirmation button is highlighted: Cancel, then Delete.
+    pub confirm_choice: usize,
+}
+
+/// A row the ⌘K switcher can land on.
+#[derive(Clone, Copy)]
+pub enum Choice {
+    Favorite(usize),
+    Radar(&'static Site),
+}
+
 pub struct State {
     /// The window clock, in seconds.
     now: f64,
@@ -133,6 +154,8 @@ pub struct State {
     pub selected: Option<String>,
     pub list_open: bool,
     pub picker: Option<Picker>,
+    pub favorites: Vec<Favorite>,
+    pub favorites_panel: Option<FavoritesPanel>,
     pub measure: Option<Measure>,
     pub theme: Theme,
 
@@ -188,6 +211,8 @@ impl State {
             selected: None,
             list_open: false,
             picker: None,
+            favorites: favorites::load(),
+            favorites_panel: None,
             measure: None,
             theme: saved_theme(),
             here: None,
@@ -321,7 +346,7 @@ impl State {
 
     /// Goes to the whole country, or back to the radar.
     pub fn toggle_national(&mut self) {
-        self.picker = None;
+        (self.picker, self.favorites_panel) = (None, None);
         let to = if self.national { self.home() } else { geo::country(self.size) };
         self.fly(to);
     }
@@ -478,7 +503,7 @@ impl State {
             self.notice = Some(("No radar here covers your location", self.now + NOTICE_SECONDS));
             return;
         }
-        (self.picker, self.selected) = (None, None);
+        (self.picker, self.favorites_panel, self.selected) = (None, None, None);
         self.follow(site);
         self.fly(Camera::around(here, 90_000.0, self.size));
     }
@@ -518,9 +543,11 @@ impl State {
         self.warnings.iter().find(|w| Some(&w.key) == self.selected.as_ref())
     }
 
-    /// Radars for the picker: matches for the query, else the ones nearest the view.
-    pub fn matches(&self) -> Vec<&'static Site> {
-        const SHOWN: usize = 7;
+    /// Favorites and radars for the picker: matches for the query, else favorites and the radars
+    /// nearest the view.
+    pub fn choices(&self) -> Vec<Choice> {
+        const RADARS: usize = 7;
+        const FAVORITES: usize = 6;
         let query = self.picker.as_ref().map(|p| p.query.text.trim().to_lowercase()).unwrap_or_default();
         let from = self.camera.center;
         let rank = |s: &Site| {
@@ -538,7 +565,16 @@ impl State {
         let mut found: Vec<(i32, f64, &Site)> =
             SITES.iter().filter_map(|s| Some((rank(s)?, geo::distance_bearing(from, s.at).0, s))).collect();
         found.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        found.into_iter().take(SHOWN).map(|f| f.2).collect()
+        let mut choices: Vec<Choice> = self
+            .favorites
+            .iter()
+            .enumerate()
+            .filter(|(_, favorite)| favorite.matches(&query))
+            .take(FAVORITES)
+            .map(|(i, _)| Choice::Favorite(i))
+            .collect();
+        choices.extend(found.into_iter().take(RADARS).map(|f| Choice::Radar(f.2)));
+        choices
     }
 
     fn fly(&mut self, to: Camera) {
@@ -568,10 +604,113 @@ impl State {
     }
 
     pub fn open_site(&mut self, site: &'static Site) {
-        self.picker = None;
+        (self.picker, self.favorites_panel) = (None, None);
         self.follow(site);
         let home = self.home();
         self.fly(home);
+    }
+
+    pub fn open_choice(&mut self, choice: Choice) {
+        match choice {
+            Choice::Favorite(index) => self.open_favorite(index),
+            Choice::Radar(site) => self.open_site(site),
+        }
+    }
+
+    // ---- favorite locations
+
+    pub fn open_favorites(&mut self, tx: &mut Tx) {
+        self.picker = None;
+        self.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: false, confirm_delete: None, confirm_choice: 0 });
+        tx.focus_when_shown("favorites-menu", false);
+    }
+
+    pub fn toggle_favorites(&mut self, tx: &mut Tx) {
+        if self.favorites_panel.is_some() {
+            self.favorites_panel = None;
+        } else {
+            self.open_favorites(tx);
+        }
+    }
+
+    /// Asks for a name, filled with a nearby city or the radar.
+    pub fn begin_save_favorite(&mut self, tx: &mut Tx) {
+        self.start_naming_favorite();
+        tx.focus("favorite-name", false);
+        tx.focus_when_shown("favorite-name", false);
+    }
+
+    fn start_naming_favorite(&mut self) {
+        self.picker = None;
+        let mut name = TextEdit::default();
+        name.replace_text(favorites::suggested_name(self.camera, self.site, self.national));
+        name.focused = true;
+        self.favorites_panel = Some(FavoritesPanel { name, index: 0, naming: true, confirm_delete: None, confirm_choice: 0 });
+    }
+
+    /// Leaves the name prompt and puts the menu back, with Save this view highlighted.
+    fn cancel_save_favorite(&mut self) {
+        if let Some(panel) = &mut self.favorites_panel {
+            (panel.naming, panel.name, panel.index, panel.confirm_delete, panel.confirm_choice) = (false, TextEdit::default(), 0, None, 0);
+        }
+    }
+
+    pub fn ask_delete_favorite(&mut self, index: usize) {
+        if index < self.favorites.len()
+            && let Some(panel) = &mut self.favorites_panel
+        {
+            (panel.confirm_delete, panel.confirm_choice) = (Some(index), 1);
+        }
+    }
+
+    pub fn cancel_delete_favorite(&mut self) {
+        if let Some(panel) = &mut self.favorites_panel {
+            (panel.confirm_delete, panel.confirm_choice) = (None, 0);
+        }
+    }
+
+    pub fn confirm_delete_favorite(&mut self) {
+        let Some(index) = self.favorites_panel.as_ref().and_then(|p| p.confirm_delete) else { return };
+        self.remove_favorite(index);
+        self.cancel_delete_favorite();
+    }
+
+    pub fn save_favorite(&mut self) {
+        let Some(panel) = self.favorites_panel.as_ref().filter(|p| p.naming) else { return };
+        let name = favorites::clip_name(panel.name.text.clone());
+        let name = if name.is_empty() { favorites::suggested_name(self.camera, self.site, self.national) } else { name };
+        favorites::remember(&mut self.favorites, Favorite::capture(name, self.camera, self.site, self.national));
+        self.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: false, confirm_delete: None, confirm_choice: 0 });
+        self.persist_favorites();
+    }
+
+    pub fn remove_favorite(&mut self, index: usize) {
+        if index < self.favorites.len() {
+            self.favorites.remove(index);
+            if let Some(panel) = &mut self.favorites_panel {
+                panel.index = panel.index.min(self.favorites.len());
+            }
+            self.persist_favorites();
+        }
+    }
+
+    /// Flies to a favorite and brings up the radar that belongs with it.
+    pub fn open_favorite(&mut self, index: usize) {
+        let Some(favorite) = self.favorites.get(index).cloned() else { return };
+        (self.picker, self.favorites_panel, self.selected) = (None, None, None);
+        if favorite.national {
+            self.fly(favorite.camera());
+            return;
+        }
+        self.follow(favorite.radar());
+        self.fly(favorite.camera());
+    }
+
+    fn persist_favorites(&self) {
+        // Tests have no feed, and must leave the user's favorites alone.
+        if self.feed.is_some() {
+            favorites::save(&self.favorites);
+        }
     }
 
     pub fn select(&mut self, key: &str) {
@@ -592,6 +731,7 @@ impl State {
     }
 
     pub fn open_picker(&mut self, tx: &mut Tx) {
+        self.favorites_panel = None;
         self.picker = Some(Picker { query: TextEdit::default(), index: 0 });
         tx.focus_when_shown("search", false);
     }
@@ -827,8 +967,15 @@ impl State {
             self.open_picker(tx);
             return true;
         }
+        if e.is_command('d') {
+            self.begin_save_favorite(tx);
+            return true;
+        }
         if e.mods.cmd || e.mods.ctrl {
             return false;
+        }
+        if self.favorites_holds_key(&e.key) {
+            return self.on_favorites_key(e, tx);
         }
         let middle = [self.size[0] / 2.0, self.size[1] / 2.0];
         match &e.key {
@@ -839,6 +986,7 @@ impl State {
                 "4" => self.choose(Product::Correlation),
                 " " => self.toggle_play(tx),
                 "d" => self.unfold = !self.unfold,
+                "f" => self.toggle_favorites(tx),
                 "l" => self.locate(),
                 "m" => self.toggle_measure(),
                 "n" => self.toggle_national(),
@@ -867,21 +1015,80 @@ impl State {
     }
 
     pub fn on_picker_key(&mut self, e: &KeyEvent) -> bool {
-        let found = self.matches();
+        let found = self.choices();
         let Some(picker) = &mut self.picker else { return false };
         match e.key {
             Key::Down => picker.index = (picker.index + 1).min(found.len().saturating_sub(1)),
             Key::Up => picker.index = picker.index.saturating_sub(1),
             Key::Escape => self.picker = None,
             Key::Enter => {
-                if let Some(site) = found.get(picker.index).or(found.first()) {
-                    self.open_site(site);
+                if let Some(&choice) = found.get(picker.index).or(found.first()) {
+                    self.open_choice(choice);
                 }
             }
             _ => {
                 picker.index = 0;
                 return false;
             }
+        }
+        true
+    }
+
+    fn favorites_nav_key(key: &Key) -> bool {
+        matches!(key, Key::Up | Key::Down | Key::Left | Key::Right | Key::Enter | Key::Escape)
+    }
+
+    /// Keys the open favorites menu keeps. Backspace and Delete edit the name while it is being typed.
+    fn favorites_holds_key(&self, key: &Key) -> bool {
+        let Some(panel) = &self.favorites_panel else { return false };
+        Self::favorites_nav_key(key) || (!panel.naming && matches!(key, Key::Backspace | Key::Delete))
+    }
+
+    /// Rows in the favorites menu: Save this view, then each saved place.
+    fn favorites_last(&self) -> usize {
+        self.favorites.len()
+    }
+
+    pub fn on_favorites_key(&mut self, e: &KeyEvent, tx: &mut Tx) -> bool {
+        let start_naming = self.favorites_panel.as_ref().is_some_and(|p| !p.naming && p.index == 0) && e.key == Key::Enter;
+        if !self.apply_favorites_key(&e.key) {
+            return false;
+        }
+        if start_naming {
+            tx.focus("favorite-name", false);
+            tx.focus_when_shown("favorite-name", false);
+        } else if e.key == Key::Escape && self.favorites_panel.as_ref().is_some_and(|p| !p.naming) {
+            tx.focus_when_shown("favorites-menu", false);
+        }
+        true
+    }
+
+    /// Moves, activates or backs out of the favorites menu. True when the key belongs to it.
+    fn apply_favorites_key(&mut self, key: &Key) -> bool {
+        let Some(panel) = &self.favorites_panel else { return false };
+        let (naming, index, confirming) = (panel.naming, panel.index, panel.confirm_delete.is_some());
+        let last = self.favorites_last();
+        match key {
+            Key::Down if !naming && !confirming => self.favorites_panel.as_mut().unwrap().index = (index + 1).min(last),
+            Key::Up if !naming && !confirming => self.favorites_panel.as_mut().unwrap().index = index.saturating_sub(1),
+            Key::Left if confirming => self.favorites_panel.as_mut().unwrap().confirm_choice = 0,
+            Key::Right if confirming => self.favorites_panel.as_mut().unwrap().confirm_choice = 1,
+            Key::Up | Key::Down if naming || confirming => {}
+            Key::Left | Key::Right if naming => {}
+            Key::Left | Key::Right => {}
+            Key::Backspace | Key::Delete if naming => return false,
+            Key::Backspace | Key::Delete if confirming => {}
+            Key::Backspace | Key::Delete if index > 0 => self.ask_delete_favorite(index - 1),
+            Key::Backspace | Key::Delete => {}
+            Key::Escape if confirming => self.cancel_delete_favorite(),
+            Key::Escape if naming => self.cancel_save_favorite(),
+            Key::Escape => self.favorites_panel = None,
+            Key::Enter if confirming && self.favorites_panel.as_ref().is_some_and(|p| p.confirm_choice == 0) => self.cancel_delete_favorite(),
+            Key::Enter if confirming => self.confirm_delete_favorite(),
+            Key::Enter if naming => self.save_favorite(),
+            Key::Enter if index == 0 => self.start_naming_favorite(),
+            Key::Enter => self.open_favorite(index - 1),
+            _ => return false,
         }
         true
     }
@@ -1099,5 +1306,265 @@ mod tests {
         s.camera = Camera::around(Point::from_lat_lon(61.2, -150.0), 900_000.0, s.size);
         s.update_view();
         assert!(!s.national, "Alaska has no national picture");
+    }
+
+    fn place(s: &mut State, site: &'static Site) {
+        s.site = site;
+        s.size = [1280.0, 820.0];
+        s.camera = Camera::around(site.at, 90_000.0, s.size);
+        s.national = false;
+    }
+
+    #[test]
+    fn saving_a_favorite_keeps_the_view_and_the_radar() {
+        let mut s = State::new();
+        s.favorites.clear();
+        place(&mut s, geo::site("KTLX").unwrap());
+        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: true, confirm_delete: None, confirm_choice: 0 });
+        s.favorites_panel.as_mut().unwrap().name.replace_text("Home");
+        s.save_favorite();
+        assert_eq!(s.favorites.len(), 1);
+        assert_eq!(s.favorites[0].name, "Home");
+        assert_eq!(s.favorites[0].site.as_deref(), Some("KTLX"));
+        assert!(!s.favorites[0].national);
+        assert!((s.favorites[0].camera().zoom - s.camera.zoom).abs() < 1e-9);
+        assert!(s.favorites[0].showing(s.camera, s.national));
+    }
+
+    #[test]
+    fn opening_a_favorite_flies_there_and_follows_its_radar() {
+        let mut s = State::new();
+        s.favorites.clear();
+        place(&mut s, geo::site("KTLX").unwrap());
+        let miami = geo::site("KAMX").unwrap();
+        s.favorites.push(Favorite::capture("Miami", Camera::around(miami.at, 90_000.0, s.size), miami, false));
+        s.open_favorite(0);
+        assert_eq!(s.site.id, "KAMX");
+        let flight = s.flight.expect("the map flies to the favorite");
+        assert!((flight.to.center.lat() - miami.at.lat()).abs() < 0.05);
+        assert!((flight.to.center.lon() - miami.at.lon()).abs() < 0.05);
+    }
+
+    #[test]
+    fn a_national_favorite_returns_to_the_saved_country_view() {
+        let mut s = State::new();
+        s.favorites.clear();
+        s.size = [1280.0, 820.0];
+        s.camera = geo::country(s.size);
+        s.national = true;
+        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: true, confirm_delete: None, confirm_choice: 0 });
+        s.favorites_panel.as_mut().unwrap().name.replace_text("United States");
+        s.save_favorite();
+        place(&mut s, geo::site("KTLX").unwrap());
+        s.open_favorite(0);
+        let flight = s.flight.expect("the map flies to the country");
+        assert!((flight.to.zoom - geo::country(s.size).zoom).abs() < 0.2);
+        s.camera = flight.to;
+        s.update_view();
+        assert!(s.national);
+    }
+
+    #[test]
+    fn the_switcher_lists_matching_favorites_ahead_of_radars() {
+        let mut s = State::new();
+        s.favorites.clear();
+        place(&mut s, geo::site("KTLX").unwrap());
+        s.favorites.push(Favorite::capture("Home", s.camera, s.site, false));
+        s.picker = Some(Picker { query: TextEdit::default(), index: 0 });
+        s.picker.as_mut().unwrap().query.replace_text("home");
+        match s.choices().first() {
+            Some(Choice::Favorite(0)) => {}
+            other => panic!("expected Home first, got {:?}", other.map(|c| match c {
+                Choice::Favorite(i) => format!("favorite {i}"),
+                Choice::Radar(site) => site.id.to_string(),
+            })),
+        }
+        s.picker.as_mut().unwrap().query.replace_text("KTLX");
+        assert!(s.choices().iter().any(|c| matches!(c, Choice::Radar(site) if site.id == "KTLX")));
+        assert!(!s.choices().iter().any(|c| matches!(c, Choice::Favorite(_))));
+    }
+
+    #[test]
+    fn removing_a_favorite_drops_it_from_the_list() {
+        let mut s = State::new();
+        s.favorites.clear();
+        place(&mut s, geo::site("KTLX").unwrap());
+        s.favorites.push(Favorite::capture("Home", s.camera, s.site, false));
+        s.favorites.push(Favorite::capture("Work", s.camera, s.site, false));
+        s.remove_favorite(0);
+        assert_eq!(s.favorites.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Work"]);
+    }
+
+    fn press(s: &mut State, key: Key) -> bool {
+        s.apply_favorites_key(&key)
+    }
+
+    #[test]
+    fn arrows_move_through_save_and_favorites_without_leaving_the_menu() {
+        let mut s = State::new();
+        s.favorites.clear();
+        place(&mut s, geo::site("KTLX").unwrap());
+        s.favorites.push(Favorite::capture("Home", s.camera, s.site, false));
+        s.favorites.push(Favorite::capture("Work", s.camera, s.site, false));
+        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: false, confirm_delete: None, confirm_choice: 0 });
+        s.tilts = vec![0.5, 1.8];
+        s.tilt = 0.5;
+        assert!(press(&mut s, Key::Down));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().index, 1);
+        assert!(press(&mut s, Key::Down));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().index, 2);
+        assert!(press(&mut s, Key::Down));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().index, 2, "the last favorite stays highlighted");
+        assert!(press(&mut s, Key::Up));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().index, 1);
+        assert!(press(&mut s, Key::Left) && press(&mut s, Key::Right));
+        assert_eq!(s.tilt, 0.5, "tilt stays put while the menu is open");
+        assert!(s.at_newest());
+    }
+
+    #[test]
+    fn enter_on_save_this_view_opens_the_name_prompt() {
+        let mut s = State::new();
+        s.favorites.clear();
+        place(&mut s, geo::site("KTLX").unwrap());
+        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: false, confirm_delete: None, confirm_choice: 0 });
+        assert!(press(&mut s, Key::Enter));
+        let panel = s.favorites_panel.as_ref().unwrap();
+        assert!(panel.naming);
+        assert!(panel.name.focused);
+        assert!(!panel.name.text.is_empty());
+    }
+
+    #[test]
+    fn enter_opens_the_highlighted_favorite() {
+        let mut s = State::new();
+        s.favorites.clear();
+        place(&mut s, geo::site("KTLX").unwrap());
+        let miami = geo::site("KAMX").unwrap();
+        s.favorites.push(Favorite::capture("Miami", Camera::around(miami.at, 90_000.0, s.size), miami, false));
+        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 1, naming: false, confirm_delete: None, confirm_choice: 0 });
+        assert!(press(&mut s, Key::Enter));
+        assert!(s.favorites_panel.is_none());
+        assert_eq!(s.site.id, "KAMX");
+    }
+
+    #[test]
+    fn escape_leaves_the_name_prompt_then_closes_the_menu() {
+        let mut s = State::new();
+        s.favorites.clear();
+        place(&mut s, geo::site("KTLX").unwrap());
+        s.start_naming_favorite();
+        assert!(s.favorites_panel.as_ref().unwrap().naming);
+        assert!(press(&mut s, Key::Escape));
+        let panel = s.favorites_panel.as_ref().expect("escape from the prompt returns to the menu");
+        assert!(!panel.naming);
+        assert_eq!(panel.index, 0);
+        assert!(press(&mut s, Key::Escape));
+        assert!(s.favorites_panel.is_none());
+    }
+
+    #[test]
+    fn enter_saves_the_name_prompt() {
+        let mut s = State::new();
+        s.favorites.clear();
+        place(&mut s, geo::site("KTLX").unwrap());
+        s.start_naming_favorite();
+        s.favorites_panel.as_mut().unwrap().name.replace_text("Home");
+        assert!(press(&mut s, Key::Enter));
+        assert_eq!(s.favorites[0].name, "Home");
+        assert!(!s.favorites_panel.as_ref().unwrap().naming);
+    }
+
+    #[test]
+    fn navigation_keys_stay_with_the_favorites_menu() {
+        for key in [Key::Up, Key::Down, Key::Left, Key::Right, Key::Enter, Key::Escape] {
+            assert!(State::favorites_nav_key(&key));
+        }
+        assert!(!State::favorites_nav_key(&Key::Text("f".into())));
+    }
+
+    #[test]
+    fn enter_saves_from_the_name_prompt_and_closes_it() {
+        let mut s = State::new();
+        s.favorites.clear();
+        place(&mut s, geo::site("KTLX").unwrap());
+        s.start_naming_favorite();
+        s.favorites_panel.as_mut().unwrap().name.replace_text("Cabin");
+        assert!(press(&mut s, Key::Enter));
+        assert_eq!(s.favorites.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Cabin"]);
+        let panel = s.favorites_panel.as_ref().expect("saving returns to the menu");
+        assert!(!panel.naming);
+    }
+
+    #[test]
+    fn delete_asks_before_removing_the_highlighted_favorite() {
+        let mut s = State::new();
+        s.favorites.clear();
+        place(&mut s, geo::site("KTLX").unwrap());
+        s.favorites.push(Favorite::capture("Home", s.camera, s.site, false));
+        s.favorites.push(Favorite::capture("Work", s.camera, s.site, false));
+        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: false, confirm_delete: None, confirm_choice: 0 });
+        assert!(press(&mut s, Key::Delete));
+        assert!(s.favorites_panel.as_ref().unwrap().confirm_delete.is_none(), "Save this view ignores Delete");
+        assert_eq!(s.favorites.len(), 2);
+        press(&mut s, Key::Down);
+        assert!(press(&mut s, Key::Backspace));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_delete, Some(0));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_choice, 1, "Delete is highlighted by default");
+        assert_eq!(s.favorites.len(), 2, "the favorite stays until the prompt is confirmed");
+        assert!(press(&mut s, Key::Escape));
+        assert!(s.favorites_panel.as_ref().unwrap().confirm_delete.is_none());
+        assert_eq!(s.favorites.len(), 2);
+        assert!(press(&mut s, Key::Delete));
+        assert!(press(&mut s, Key::Left));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_choice, 0);
+        assert!(press(&mut s, Key::Enter));
+        assert_eq!(s.favorites.len(), 2, "Enter on Cancel leaves the favorite");
+        assert!(s.favorites_panel.as_ref().unwrap().confirm_delete.is_none());
+        assert!(press(&mut s, Key::Delete));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_choice, 1);
+        assert!(press(&mut s, Key::Right));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_choice, 1);
+        assert!(press(&mut s, Key::Enter));
+        assert_eq!(s.favorites.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Work"]);
+        assert!(s.favorites_panel.as_ref().unwrap().confirm_delete.is_none());
+    }
+
+    #[test]
+    fn confirmation_arrows_and_enter_stay_in_the_dialog() {
+        let mut s = State::new();
+        s.favorites.clear();
+        place(&mut s, geo::site("KTLX").unwrap());
+        s.favorites.push(Favorite::capture("Home", s.camera, s.site, false));
+        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 1, naming: false, confirm_delete: None, confirm_choice: 0 });
+        s.tilts = vec![0.5, 1.8];
+        s.tilt = 0.5;
+        s.ask_delete_favorite(0);
+        assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_choice, 1);
+        assert!(s.favorites_holds_key(&Key::Left) && s.favorites_holds_key(&Key::Right) && s.favorites_holds_key(&Key::Enter));
+        assert!(press(&mut s, Key::Left) && press(&mut s, Key::Up) && press(&mut s, Key::Down));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_choice, 0);
+        assert!(press(&mut s, Key::Right));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_choice, 1);
+        assert_eq!(s.tilt, 0.5);
+        assert!(s.at_newest());
+        assert_eq!(s.favorites.len(), 1);
+    }
+
+    #[test]
+    fn backspace_and_delete_edit_the_name_instead_of_the_menu() {
+        let mut s = State::new();
+        s.favorites.clear();
+        place(&mut s, geo::site("KTLX").unwrap());
+        s.favorites.push(Favorite::capture("Home", s.camera, s.site, false));
+        s.start_naming_favorite();
+        assert!(!press(&mut s, Key::Backspace));
+        assert!(!press(&mut s, Key::Delete));
+        assert!(!s.favorites_holds_key(&Key::Backspace));
+        assert!(!s.favorites_holds_key(&Key::Delete));
+        assert!(s.favorites_panel.as_ref().unwrap().naming);
+        assert_eq!(s.favorites.len(), 1);
+        s.cancel_save_favorite();
+        assert!(s.favorites_holds_key(&Key::Delete));
     }
 }
