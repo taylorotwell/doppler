@@ -4,10 +4,11 @@ use rune::tok::TextStyle;
 use rune::{Anim, Color, Cursor, Cx, El, LineCap, ScrollSpec, Shape, Transition, Tx, canvas, col, effect, el, row, spacer, text, text_input};
 
 use crate::alerts::{Kind, Warning};
+use crate::favorites::{self, Favorite};
 use crate::geo::{self, PLACES, RANGE_M, Site};
 use crate::palette::{Moment, Product};
 use crate::theme::Theme;
-use crate::{History, Link, Motion, State, gpu};
+use crate::{Choice, History, Link, Motion, State, gpu};
 
 const TITLE: TextStyle = TextStyle::new(13.5, 600.0);
 const BODY: TextStyle = TextStyle::new(13.0, 450.0);
@@ -55,6 +56,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if s.picker.is_some() {
         root = root.child(picker(s, cx));
+    }
+    if s.favorites_panel.is_some() {
+        root = root.child(favorites_panel(s, cx));
     }
     root
 }
@@ -201,6 +205,7 @@ fn top_bar(s: &State, cx: &mut Cx<State>) -> El {
         .child(site_button(s))
         .child(locate_button(s))
         .child(national_button(s))
+        .child(favorites_button(s))
         .child(measure_button(s))
         .child(theme_button(s))
         .child(spacer())
@@ -233,7 +238,10 @@ fn site_button(s: &State) -> El {
         .hover(t.tint(0.05))
         .press(t.tint(0.09))
         .focusable(true)
-        .on_press(|s: &mut State, tx: &mut Tx| if s.picker.is_some() { s.picker = None } else { s.open_picker(tx) });
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            s.favorites_panel = None;
+            if s.picker.is_some() { s.picker = None } else { s.open_picker(tx) }
+        });
     glass(t, button).radius(17.0)
 }
 
@@ -286,6 +294,15 @@ fn round_button(t: Theme, key: &'static str, name: &'static str, icon: Shape, pr
         .on_press(move |s: &mut State, tx: &mut Tx| press(s, tx))
         .child(canvas(icon).size(14.0, 14.0));
     glass(t, button).radius(17.0)
+}
+
+/// A star: saved places, and a way back to them.
+fn favorites_button(s: &State) -> El {
+    let saved = s.favorites.iter().any(|f| f.showing(s.camera, s.national));
+    let open = s.favorites_panel.is_some();
+    let star = "M7 1.15 8.55 5.05 12.75 5.2 9.45 7.85 10.55 11.9 7 9.55 3.45 11.9 4.55 7.85 1.25 5.2 5.45 5.05Z";
+    let name = if open { "Hide favorites" } else { "Favorite locations" };
+    round_button(s.theme, "favorites", name, icon(s.theme, star, saved || open), |s, tx| s.toggle_favorites(tx))
 }
 
 fn notice_pill(t: Theme, notice: &'static str) -> El {
@@ -755,7 +772,7 @@ fn picker(s: &State, cx: &mut Cx<State>) -> El {
     let field = text_input(&picker.query, TextStyle::new(14.5, 450.0))
         .key("search")
         .label("Find a radar")
-        .placeholder("Find a radar by city or ID", t.soft())
+        .placeholder("Find a favorite or radar", t.soft())
         .color(t.ink())
         .w_full()
         .px(14.0)
@@ -763,12 +780,15 @@ fn picker(s: &State, cx: &mut Cx<State>) -> El {
         .on_edit(|s: &mut State| &mut s.picker.get_or_insert_with(|| crate::Picker { query: Default::default(), index: 0 }).query)
         .on_key(|s: &mut State, e, _: &mut Tx| s.on_picker_key(e));
     let mut rows = col().w_full().padding(6.0).gap(1.0);
-    let found = s.matches();
+    let found = s.choices();
     if found.is_empty() {
-        rows = rows.child(text("No radar by that name").font(BODY).color(t.soft()).px(10.0).py(9.0));
+        rows = rows.child(text("No favorite or radar by that name").font(BODY).color(t.soft()).px(10.0).py(9.0));
     }
-    for (i, site) in found.into_iter().enumerate() {
-        rows = rows.child(site_row(s, site, i == picker.index));
+    for (i, choice) in found.into_iter().enumerate() {
+        rows = rows.child(match choice {
+            Choice::Favorite(index) => picker_favorite_row(s, index, i == picker.index),
+            Choice::Radar(site) => site_row(s, site, i == picker.index),
+        });
     }
     let panel = glass(t, col().w(PANEL_W).child(field).child(el().w_full().h(1.0).fill(t.tint(0.07))).child(rows))
         .key("picker")
@@ -803,6 +823,173 @@ fn site_row(s: &State, site: &'static Site, highlighted: bool) -> El {
         .child(text(format!("{} mi", thousands(miles.round() as i64))).font(SMALL).color(t.soft()))
 }
 
+fn picker_favorite_row(s: &State, index: usize, highlighted: bool) -> El {
+    let t = s.theme;
+    let Some(favorite) = s.favorites.get(index) else { return el() };
+    let detail = favorite_detail(favorite);
+    row()
+        .key(format!("favorite-choice-{index}"))
+        .role("option")
+        .label(format!("{}, {detail}", favorite.name))
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .gap(8.0)
+        .items_center()
+        .radius(8.0)
+        .fill(t.tint(if highlighted { 0.08 } else { 0.0 }))
+        .hover(t.tint(0.05))
+        .on_press(move |s: &mut State| s.open_favorite(index))
+        .child(text(favorite.name.clone()).font(STRONG).color(t.ink()))
+        .child(text(detail).font(SMALL).color(t.soft()))
+        .child(spacer())
+        .child(text("Favorite").font(SMALL).color(t.soft()))
+}
+
+fn favorite_detail(favorite: &Favorite) -> String {
+    if favorite.national { "All radars".into() } else { favorite.radar().id.to_string() }
+}
+
+// ---- favorite locations
+
+fn favorites_panel(s: &State, cx: &mut Cx<State>) -> El {
+    let t = s.theme;
+    let Some(panel) = &s.favorites_panel else { return el() };
+    let mut body = col().w(PANEL_W);
+    if let Some(index) = panel.confirm_delete {
+        let name = s.favorites.get(index).map(|f| f.name.as_str()).unwrap_or("this favorite");
+        body = body
+            .child(text(format!("Delete {name}?")).font(STRONG).color(t.ink()).px(16.0).py(12.0))
+            .child(el().w_full().h(1.0).fill(t.tint(0.07)))
+            .child(
+                row()
+                    .w_full()
+                    .padding(6.0)
+                    .gap(1.0)
+                    .child(confirm_button(t, "cancel-delete", "Cancel", false, panel.confirm_choice == 0, State::cancel_delete_favorite))
+                    .child(confirm_button(t, "confirm-delete", "Delete", true, panel.confirm_choice == 1, State::confirm_delete_favorite)),
+            );
+    } else if panel.naming {
+        let field = text_input(&panel.name, TextStyle::new(14.5, 450.0))
+            .key("favorite-name")
+            .label("Name this favorite")
+            .placeholder("Name this view", t.soft())
+            .color(t.ink())
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .max_len(favorites::NAME_LIMIT)
+            .single_line()
+            .on_edit(|s: &mut State| {
+                &mut s.favorites_panel.get_or_insert_with(|| crate::FavoritesPanel { name: Default::default(), index: 0, naming: true, confirm_delete: None, confirm_choice: 0 }).name
+            })
+            .on_input_key(|s: &mut State, e, tx: &mut Tx| match e.key {
+                rune::Key::Enter | rune::Key::Escape => s.on_favorites_key(e, tx),
+                _ => false,
+            })
+            .on_submit(|s: &mut State, _: &mut Tx| s.save_favorite())
+            .on_key(|s: &mut State, e, tx: &mut Tx| s.on_favorites_key(e, tx));
+        body = body.child(field).child(el().w_full().h(1.0).fill(t.tint(0.07))).child(
+            row()
+                .key("save-favorite")
+                .role("button")
+                .label("Save favorite")
+                .w_full()
+                .h(40.0)
+                .px(16.0)
+                .items_center()
+                .hover(t.tint(0.05))
+                .on_press(State::save_favorite)
+                .child(text("Save this view").font(STRONG).color(t.ink())),
+        );
+    } else {
+        body = body.child(
+            row()
+                .key("begin-save")
+                .role("button")
+                .label("Save this view")
+                .w_full()
+                .h(40.0)
+                .px(16.0)
+                .items_center()
+                .fill(t.tint(if panel.index == 0 { 0.08 } else { 0.0 }))
+                .hover(t.tint(0.05))
+                .focusable(true)
+                .on_press(|s: &mut State, tx: &mut Tx| s.begin_save_favorite(tx))
+                .on_key(|s: &mut State, e, tx: &mut Tx| s.on_favorites_key(e, tx))
+                .child(text("Save this view").font(STRONG).color(t.ink())),
+        );
+        body = body.child(el().w_full().h(1.0).fill(t.tint(0.07)));
+        let mut list = col().w_full().padding(6.0).gap(1.0).max_h((s.size[1] - 160.0).max(120.0)).scroll(ScrollSpec::default());
+        if s.favorites.is_empty() {
+            list = list.child(text("No favorites yet").font(BODY).color(t.soft()).px(10.0).py(9.0));
+        }
+        for (i, favorite) in s.favorites.iter().enumerate() {
+            list = list.child(favorite_row(t, favorite, i, panel.index == i + 1));
+        }
+        body = body.child(list);
+    }
+    let panel = solid(glass(t, body)).key("favorites-menu").focusable(true).on_key(|s: &mut State, e, tx: &mut Tx| s.on_favorites_key(e, tx)).clip_rounded(13.0);
+    el().key("favorites-layer")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .on_press(|s: &mut State| s.favorites_panel = None)
+        .child(panel.absolute(lead(cx), 52.0).on_press(|_: &mut State| {}))
+}
+
+fn favorite_row(t: Theme, favorite: &Favorite, index: usize, highlighted: bool) -> El {
+    let detail = favorite_detail(favorite);
+    row()
+        .key(format!("favorite-{index}"))
+        .role("option")
+        .label(format!("{}, {detail}", favorite.name))
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .gap(8.0)
+        .items_center()
+        .radius(8.0)
+        .fill(t.tint(if highlighted { 0.08 } else { 0.0 }))
+        .hover(t.tint(0.05))
+        .focusable(true)
+        .on_press(move |s: &mut State| s.open_favorite(index))
+        .on_key(|s: &mut State, e, tx: &mut Tx| s.on_favorites_key(e, tx))
+        .child(text(favorite.name.clone()).font(STRONG).color(t.ink()).grow(1.0).truncate())
+        .child(text(detail).font(SMALL).color(t.soft()))
+        .child(
+            row()
+                .key(format!("forget-{index}"))
+                .role("button")
+                .label(format!("Remove {}", favorite.name))
+                .size(22.0, 22.0)
+                .items_center()
+                .justify_center()
+                .radius(6.0)
+                .hover(t.tint(0.08))
+                .on_press(move |s: &mut State| s.ask_delete_favorite(index))
+                .child(text("\u{00d7}").font(STRONG).color(t.soft())),
+        )
+}
+
+fn confirm_button(t: Theme, key: &'static str, name: &'static str, danger: bool, highlighted: bool, press: fn(&mut State)) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(name)
+        .grow(1.0)
+        .h(34.0)
+        .items_center()
+        .justify_center()
+        .radius(8.0)
+        .fill(if highlighted { t.chosen() } else { t.tint(0.0) })
+        .hover(t.tint(0.05))
+        .focusable(true)
+        .on_press(move |s: &mut State| press(s))
+        .on_key(|s: &mut State, e, tx: &mut Tx| s.on_favorites_key(e, tx))
+        .child(text(name).font(STRONG).color(if danger { t.amber() } else { t.ink() }))
+}
+
 // ---- states for headless snapshots
 
 type Scene = (&'static str, fn(&mut State));
@@ -822,6 +1009,27 @@ pub const SCENES: &[Scene] = &[
     }),
     ("raw", |s| s.smooth = false),
     ("warnings", |s| s.list_open = true),
-    ("picker", |s| s.picker = Some(crate::Picker { query: Default::default(), index: 0 })),
+    ("picker", |s| {
+        s.favorites = vec![Favorite::capture("Home", s.camera, s.site, false)];
+        s.picker = Some(crate::Picker { query: Default::default(), index: 0 });
+    }),
+    ("favorites", |s| {
+        s.favorites = vec![Favorite::capture("Home", s.camera, s.site, false), Favorite::capture("United States", geo::country(s.size), s.site, true)];
+        s.favorites_panel = Some(crate::FavoritesPanel { name: Default::default(), index: 0, naming: false, confirm_delete: None, confirm_choice: 0 });
+    }),
+    ("favorite-name", |s| {
+        let mut name = rune::TextEdit::default();
+        name.replace_text("Oklahoma City");
+        s.favorites_panel = Some(crate::FavoritesPanel { name, index: 0, naming: true, confirm_delete: None, confirm_choice: 0 });
+    }),
+    ("favorite-delete", |s| {
+        s.favorites = vec![Favorite::capture("Home", s.camera, s.site, false)];
+        s.favorites_panel = Some(crate::FavoritesPanel { name: Default::default(), index: 1, naming: false, confirm_delete: Some(0), confirm_choice: 1 });
+    }),
+    ("favorites-light", |s| {
+        s.theme = Theme::Light;
+        s.favorites = vec![Favorite::capture("Home", s.camera, s.site, false), Favorite::capture("United States", geo::country(s.size), s.site, true)];
+        s.favorites_panel = Some(crate::FavoritesPanel { name: Default::default(), index: 0, naming: false, confirm_delete: None, confirm_choice: 0 });
+    }),
 ];
 
